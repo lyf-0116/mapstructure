@@ -899,7 +899,7 @@ func (d *Decoder) decodeMapFromMap(name string, dataVal reflect.Value, val refle
 
 	// If we had errors, return those
 	if len(errors) > 0 {
-		return &Error{errors}
+		return &Error{Errors: errors}
 	}
 
 	return nil
@@ -1148,7 +1148,7 @@ func (d *Decoder) decodeSlice(name string, data interface{}, val reflect.Value) 
 
 	// If there were errors, we return those
 	if len(errors) > 0 {
-		return &Error{errors}
+		return &Error{Errors: errors}
 	}
 
 	return nil
@@ -1215,7 +1215,7 @@ func (d *Decoder) decodeArray(name string, data interface{}, val reflect.Value) 
 
 	// If there were errors, we return those
 	if len(errors) > 0 {
-		return &Error{errors}
+		return &Error{Errors: errors}
 	}
 
 	return nil
@@ -1264,6 +1264,14 @@ func (d *Decoder) decodeStruct(name string, data interface{}, val reflect.Value)
 	}
 }
 
+// structField is a target field collected while flattening squashed
+// embedded structs, together with the effective name used to claim a key.
+type structField struct {
+	field reflect.StructField
+	val   reflect.Value
+	name  string
+}
+
 func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) error {
 	dataValType := dataVal.Type()
 	if kind := dataValType.Key().Kind(); kind != reflect.String && kind != reflect.Interface {
@@ -1281,6 +1289,7 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 
 	targetValKeysUnused := make(map[interface{}]struct{})
 	errors := make([]string, 0)
+	wrappedErrors := make([]error, 0)
 
 	// This slice will keep track of all the structs we'll be decoding.
 	// There can be more than one struct if there are embedded structs
@@ -1290,16 +1299,11 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 
 	// Compile the list of all the fields that we're going to be decoding
 	// from all the structs.
-	type field struct {
-		field reflect.StructField
-		val   reflect.Value
-	}
-
 	// remainField is set to a valid field set with the "remain" tag if
 	// we are keeping track of remaining values.
-	var remainField *field
+	var remainField *structField
 
-	fields := []field{}
+	fields := []structField{}
 	for len(structs) > 0 {
 		structVal := structs[0]
 		structs = structs[1:]
@@ -1312,6 +1316,14 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 			if fieldVal.Kind() == reflect.Ptr && fieldVal.Elem().Kind() == reflect.Struct {
 				// Handle embedded struct pointers as embedded structs.
 				fieldVal = fieldVal.Elem()
+			}
+
+			// Unexported fields can never be set, so they take no part in
+			// key ownership. They are also excluded from the "unset"
+			// accounting: ErrorUnset must not report fields that cannot be
+			// populated by design.
+			if fieldType.PkgPath != "" {
+				continue
 			}
 
 			// If "squash" is specified in the tag, we squash the field down.
@@ -1332,9 +1344,22 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 				}
 			}
 
+			// Resolve the effective name used to match a source key. A
+			// field explicitly ignored via the "-" tag is excluded from
+			// ownership and the "unset" accounting just like an unexported
+			// field.
+			fieldName := fieldType.Name
+			tagName := strings.SplitN(fieldType.Tag.Get(d.config.TagName), ",", 2)[0]
+			if tagName == "-" {
+				continue
+			}
+			if tagName != "" {
+				fieldName = tagName
+			}
+
 			if squash {
 				if fieldVal.Kind() != reflect.Struct {
-					errors = appendErrors(errors,
+					errors, wrappedErrors = appendStructError(errors, wrappedErrors,
 						fmt.Errorf("%s: unsupported type for squash: %s", fieldType.Name, fieldVal.Kind()))
 				} else {
 					structs = append(structs, fieldVal)
@@ -1344,51 +1369,118 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 
 			// Build our field
 			if remain {
-				remainField = &field{fieldType, fieldVal}
+				remainField = &structField{field: fieldType, val: fieldVal, name: fieldName}
 			} else {
 				// Normal struct field, store it away
-				fields = append(fields, field{fieldType, fieldVal})
+				fields = append(fields, structField{field: fieldType, val: fieldVal, name: fieldName})
 			}
 		}
 	}
 
-	// for fieldType, field := range fields {
+	// Assign every source key to at most one field. The assignment runs in
+	// two reserved phases instead of letting each field scan the whole key
+	// set on its own: exact names are claimed first, and only the keys left
+	// over afterwards are offered to MatchName. This makes the result
+	// independent of Go's randomized map iteration and prevents a single key
+	// from being written into two fields.
+	type assignment struct {
+		field structField
+		key   string
+	}
+
+	assignments := make([]assignment, 0, len(fields))
+	claimedKeys := make(map[string]struct{})
+
+	// Phase 1: claim keys by the exact effective field name. The map lookup
+	// is case-sensitive; duplicate field names keep the first owner because
+	// the key is reserved on first claim.
 	for _, f := range fields {
-		field, fieldValue := f.field, f.val
-		fieldName := field.Name
-
-		tagValue := field.Tag.Get(d.config.TagName)
-		tagValue = strings.SplitN(tagValue, ",", 2)[0]
-		if tagValue != "" {
-			fieldName = tagValue
-		}
-
-		rawMapKey := reflect.ValueOf(fieldName)
-		rawMapVal := dataVal.MapIndex(rawMapKey)
-		if !rawMapVal.IsValid() {
-			// Do a slower search by iterating over each key and
-			// doing case-insensitive search.
-			for dataValKey := range dataValKeys {
-				mK, ok := dataValKey.Interface().(string)
-				if !ok {
-					// Not a string key
-					continue
-				}
-
-				if d.config.MatchName(mK, fieldName) {
-					rawMapKey = dataValKey
-					rawMapVal = dataVal.MapIndex(dataValKey)
-					break
-				}
-			}
-
-			if !rawMapVal.IsValid() {
-				// There was no matching key in the map for the value in
-				// the struct. Remember it for potential errors and metadata.
-				targetValKeysUnused[fieldName] = struct{}{}
+		if rawMapVal := dataVal.MapIndex(reflect.ValueOf(f.name)); rawMapVal.IsValid() {
+			if _, claimed := claimedKeys[f.name]; claimed {
 				continue
 			}
+			claimedKeys[f.name] = struct{}{}
+			assignments = append(assignments, assignment{field: f, key: f.name})
 		}
+	}
+
+	// Sort the source keys once so MatchName scans are deterministic and so
+	// that ambiguity reporting is stable.
+	sortedDataKeys := make([]string, 0, len(dataValKeys))
+	for dataValKey := range dataValKeys {
+		mK, ok := dataValKey.Interface().(string)
+		if !ok {
+			// Not a string key.
+			continue
+		}
+		sortedDataKeys = append(sortedDataKeys, mK)
+	}
+	sort.Strings(sortedDataKeys)
+
+	// Phase 2: fields without an exact key collect candidates from the keys
+	// that remain unclaimed. Each remaining key is matched against every
+	// unassigned field; a key with several matching fields is ambiguous and
+	// is reported instead of being claimed by whichever field wins the map
+	// iteration race. Keys with exactly one candidate are reserved by that
+	// field, so no key can ever reach two fields.
+	assignedFields := make(map[string]struct{}, len(assignments))
+	for _, a := range assignments {
+		assignedFields[a.field.name] = struct{}{}
+	}
+
+	unassignedFields := make([]structField, 0, len(fields))
+	for _, f := range fields {
+		if _, assigned := assignedFields[f.name]; !assigned {
+			unassignedFields = append(unassignedFields, f)
+		}
+	}
+
+	for _, mK := range sortedDataKeys {
+		if _, claimed := claimedKeys[mK]; claimed {
+			continue
+		}
+
+		candidates := make([]structField, 0, 1)
+		for _, f := range unassignedFields {
+			if d.config.MatchName(mK, f.name) {
+				candidates = append(candidates, f)
+			}
+		}
+
+		switch len(candidates) {
+		case 0:
+			// No unassigned field wants this key; leave it unused.
+			continue
+		case 1:
+			owner := candidates[0]
+			claimedKeys[mK] = struct{}{}
+			assignments = append(assignments, assignment{field: owner, key: mK})
+			// The owner now has a key and must not be considered again.
+			unassignedFields = removeField(unassignedFields, owner.name)
+		default:
+			competingFields := make([]string, 0, len(candidates))
+			for _, candidate := range candidates {
+				competingFields = append(competingFields, candidate.name)
+			}
+			err := &AmbiguousKeyError{
+				Name:   name,
+				Key:    mK,
+				Fields: competingFields,
+			}
+			errors, wrappedErrors = appendStructError(errors, wrappedErrors, err)
+		}
+	}
+
+	// Fields that still own no key after both phases are unset.
+	for _, f := range unassignedFields {
+		targetValKeysUnused[f.name] = struct{}{}
+	}
+
+	// Decode each reserved key into its single owner.
+	for _, a := range assignments {
+		fieldValue := a.field.val
+		rawMapKey := reflect.ValueOf(a.key)
+		rawMapVal := dataVal.MapIndex(rawMapKey)
 
 		if !fieldValue.IsValid() {
 			// This should never happen
@@ -1404,6 +1496,8 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		// Delete the key we're using from the unused map so we stop tracking
 		delete(dataValKeysUnused, rawMapKey.Interface())
 
+		fieldName := a.field.name
+
 		// If the name is empty string, then we're at the root, and we
 		// don't dot-join the fields.
 		if name != "" {
@@ -1411,7 +1505,7 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		}
 
 		if err := d.decode(fieldName, rawMapVal.Interface(), fieldValue); err != nil {
-			errors = appendErrors(errors, err)
+			errors, wrappedErrors = appendStructError(errors, wrappedErrors, err)
 		}
 	}
 
@@ -1426,7 +1520,7 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 
 		// Decode it as-if we were just decoding this map onto our map.
 		if err := d.decodeMap(name, remain, remainField.val); err != nil {
-			errors = appendErrors(errors, err)
+			errors, wrappedErrors = appendStructError(errors, wrappedErrors, err)
 		}
 
 		// Set the map to nil so we have none so that the next check will
@@ -1441,23 +1535,23 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		}
 		sort.Strings(keys)
 
-		err := fmt.Errorf("'%s' has invalid keys: %s", name, strings.Join(keys, ", "))
-		errors = appendErrors(errors, err)
+		err := &UnusedKeyError{Name: name, Keys: keys}
+		errors, wrappedErrors = appendStructError(errors, wrappedErrors, err)
 	}
 
 	if d.config.ErrorUnset && len(targetValKeysUnused) > 0 {
-		keys := make([]string, 0, len(targetValKeysUnused))
+		fields := make([]string, 0, len(targetValKeysUnused))
 		for rawKey := range targetValKeysUnused {
-			keys = append(keys, rawKey.(string))
+			fields = append(fields, rawKey.(string))
 		}
-		sort.Strings(keys)
+		sort.Strings(fields)
 
-		err := fmt.Errorf("'%s' has unset fields: %s", name, strings.Join(keys, ", "))
-		errors = appendErrors(errors, err)
+		err := &UnsetFieldError{Name: name, Fields: fields}
+		errors, wrappedErrors = appendStructError(errors, wrappedErrors, err)
 	}
 
 	if len(errors) > 0 {
-		return &Error{errors}
+		return &Error{Errors: errors, wrapped: wrappedErrors}
 	}
 
 	// Add the unused keys to the list of unused keys if we're tracking metadata
@@ -1481,6 +1575,16 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 	}
 
 	return nil
+}
+
+// removeField drops the field with the given effective name from the slice.
+func removeField(fields []structField, name string) []structField {
+	for i, f := range fields {
+		if f.name == name {
+			return append(fields[:i], fields[i+1:]...)
+		}
+	}
+	return fields
 }
 
 func isEmptyValue(v reflect.Value) bool {

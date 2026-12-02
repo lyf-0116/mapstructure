@@ -1,3 +1,19 @@
+## Unreleased
+
+* Struct field ownership is now resolved in a single, deterministic pass:
+  exact tag names claim keys first, and only unclaimed keys are offered to
+  `MatchName`. A key is owned by at most one field, so squashed/embedded
+  fields can no longer double-write the same key or depend on map iteration
+  order.
+* A key matching more than one field under `MatchName` now returns an
+  `AmbiguousKeyError` instead of silently picking a field.
+* Unexported fields and fields tagged `mapstructure:"-"` no longer count as
+  unset, so they cannot trigger `ErrorUnset`.
+* `ErrorUnused` and `ErrorUnset` failures are exposed as the typed
+  `UnusedKeyError` and `UnsetFieldError` values, reachable via
+  `errors.As` on the decode error (or `Error.WrappedErrors`/`Unwrap`), in
+  addition to the existing `Error.Errors` strings.
+
 ## 1.5.1
 
 * Wrap errors so they're compatible with `errors.Is` and `errors.As` [GH-282]
